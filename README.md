@@ -6,7 +6,7 @@ Course project, Computer Networks, FAST-NUCES Islamabad.
 
 **Authors:** Subhan Ahmed (24I-2613), Sohaib Hayat Rana (24I-0010)
 
-**Links:** [Paper (PDF)](paper/Phase4_Research_Paper.pdf) | [Presentation video](VIDEO_LINK_HERE) | [Dataset](https://zenodo.org/record/7963302)
+**Links:** [Paper (PDF)](paper/Research_Paper.pdf) | [Presentation video]((https://www.youtube.com/watch?v=JFFP6yihR1k)) | [Dataset](https://zenodo.org/record/7963302)
 
 ---
 
@@ -59,11 +59,9 @@ This repository does not contain the dataset. The notebook loads it with `cesnet
 ├── README.md
 ├── notebooks/
 │   └── Phase3_Implimentation_and_experimentation.ipynb
-├── paper/
-│   ├── Phase4_Research_Paper.pdf
-│   └── latex/                (main.tex, references.bib, figs/)
-├── results/                  (res_all.csv, res_seeds.csv, res_prf.csv, efficiency.csv)
-└── figures/
+└── paper/
+    ├── Phase4_Research_Paper.pdf
+    └── latex/                (main.tex, references.bib, figs/)
 ```
 
 Adjust the tree to match what you actually upload.
