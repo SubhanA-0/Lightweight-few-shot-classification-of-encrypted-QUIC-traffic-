@@ -6,7 +6,7 @@ Course project, Computer Networks, FAST-NUCES Islamabad.
 
 **Authors:** Subhan Ahmed (24I-2613), Sohaib Hayat Rana (24I-0010)
 
-**Links:** [Paper (PDF)](paper/Research_Paper.pdf) | [Presentation video]((https://www.youtube.com/watch?v=JFFP6yihR1k)) | [Dataset](https://zenodo.org/record/7963302)
+**Links:** [Paper (PDF)](paper/Research_Paper.pdf) | [Presentation video](https://www.youtube.com/watch?v=JFFP6yihR1k) | [Dataset](https://zenodo.org/record/7963302)
 
 ---
 
