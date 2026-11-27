@@ -1,0 +1,559 @@
+\documentclass[journal]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs,multirow,array}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc}
+\usepackage{url}
+\usepackage[caption=false,font=footnotesize]{subfig}
+\usepackage{microtype}
+\usepackage{xcolor}
+\hyphenation{en-crypt-ed}
+\newcommand{\bz}{\bar{\mathbf z}}
+\newcommand{\ie}{i.e.,\ }
+\begin{document}
+
+\title{Lightweight Few-Shot Classification of Encrypted QUIC Traffic: A Leakage-Resistant Study of Depthwise-Separable Encoders}
+
+\author{Subhan~Ahmed,~Sohaib~Hayat~Rana%
+\thanks{The authors are with the National University of Computer and Emerging Sciences (FAST-NUCES), Islamabad, Pakistan (e-mail: [author e-mail]; student IDs 24I-2613 and 24I-0010).}%
+\thanks{Course project, Computer Networks, November 2026.}}
+
+\markboth{Computer Networks Research Project, Phase 4}{Ahmed and Rana: Lightweight Few-Shot Classification of Encrypted QUIC Traffic}
+\maketitle
+
+\begin{abstract}
+Encrypted traffic classifiers are usually trained for a fixed set of services, so every new service requires a large labelled set and retraining, and many published models are too large for edge devices. This paper studies whether a lightweight encoder can recognise new encrypted traffic classes from a handful of labelled flows under a leakage-resistant evaluation. A 66,240-parameter depthwise-separable 1D-CNN is pre-trained with supervised contrastive (SupCon) learning on 70 base classes of CESNET-QUIC22 and classifies 31 disjoint novel classes with a prototypical network. The evaluation uses flow-level splits, duplicate removal, training-only scaling, and queries from the week after the support flows. With 5 labelled flows per class, the model reaches a macro F1 of $0.762\pm0.007$ in 5-way episodes and $0.457\pm0.004$ over all 31 novel classes, against 0.459 and 0.239 for a Random Forest on flow statistics. Contrary to the initial hypothesis, SupCon pre-training did not help: cross-entropy training of the same encoder was 0.014--0.030 higher in 5-way macro F1, and a linear probe on its embeddings was best at 5 and 10 shots (0.802 and 0.844). Depthwise-separable convolutions use 44\% fewer parameters and $2.7\times$ fewer multiply--accumulate operations than standard convolutions for a macro-F1 loss of at most 0.010. Packet size is the most informative input (removal: $-0.053$), and a one-week time shift lowers macro F1 by at most 0.021. The results are limited to one dataset, one class split, and a one-week gap.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Encrypted traffic classification, few-shot learning, QUIC, lightweight neural networks, prototypical networks, supervised contrastive learning.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{C}{lassifying} encrypted network traffic by service or application supports quality-of-service management, capacity planning, and security monitoring without inspecting payloads. Because payloads are hidden, classifiers rely on side-channel information such as packet sizes, directions, and inter-packet times, and deep models trained on such sequences are now the dominant approach \cite{rezaei2019,pettorru2025}. QUIC, which runs over UDP and encrypts most of the transport header in addition to the payload, makes this setting particularly restrictive.
+
+Existing work has three limitations that matter in practice. First, most classifiers are closed-set: they are trained for a fixed list of classes, so adding a service means collecting a large labelled set and retraining \cite{qiu2025,elshewey2025,ismail2026}. Few-shot approaches address this \cite{li2025clmetaflow,ictmeta2026}, but the reviewed ones are evaluated on older ISCX-style data or rely on heavy models. Second, models designed for resource-constrained devices \cite{feng2026cema,ghaleb2025,hwnas2026} are evaluated as closed-set classifiers, so their size is not matched with an ability to adapt. Third, recent critical studies \cite{wick2025,zhao2025} argue for strong simple baselines before architectural complexity is credited, which makes the evaluation design, including how flows are split and how classes are held out, as important as the model.
+
+\textbf{Research gap.} There is limited evidence that a lightweight encrypted-traffic classifier can adapt to new traffic classes from only a small number of labelled flows while maintaining reliable performance under leakage-resistant evaluation on current network traffic.
+
+This paper addresses that gap on the CESNET-QUIC22 dataset \cite{luxemburk2023}. The contributions are:
+\begin{itemize}
+\item A leakage-resistant few-shot protocol for QUIC service classification with disjoint base and novel classes, flow-level splits, exact-duplicate removal, training-only scaling, and support and query flows separated by one week.
+\item A 66,240-parameter depthwise-separable 1D-CNN encoder with prototype-based adaptation, compared with four baselines (a Random Forest, a standard CNN, a linear-probe variant, and a cross-entropy variant) under identical inputs, splits, and episodes, with three training seeds for the main models.
+\item A negative result: SupCon pre-training did not improve few-shot macro F1 in this setup, and a linear probe on cross-entropy embeddings was the best option at 5 and 10 shots.
+\item An ablation of inputs and components showing that packet size is the most important input, flow statistics are redundant, and depthwise-separable convolutions cost at most 0.010 macro F1 for 44\% fewer parameters.
+\item A comparison with the reported results of the base papers that states which comparisons are meaningful, and an error analysis exposing large per-class differences.
+\end{itemize}
+The remainder of the paper reviews related work (Section~II), describes the methodology (III) and experimental setup (IV), reports results (V), compares with base papers (VI), presents the ablation study (VII), discusses implications and limitations (VIII), and concludes (IX).
+
+\section{Related Work}
+\subsection{Closed-set deep traffic classification}
+Surveys describe how deep models replaced hand-crafted flow features for encrypted traffic \cite{rezaei2019}. Low-complexity CNNs on QUIC traffic reach almost 92\% accuracy but confuse chat and VoIP \cite{pettorru2025}. Semi-supervised training with Mean Teacher reaches up to 97.84\% and 86.3\% accuracy on two ISCX datasets \cite{qiu2025}, and a stacked ensemble of five networks reaches a macro F1 of 0.9932 on six HTTPS categories \cite{elshewey2025}. A Random Forest on mobile traffic reaches 71.83\% accuracy and a macro F1 of 0.6701 over 20 applications \cite{ismail2026}. These results use a fixed label set, differ in class granularity, and are not comparable across papers; none addresses a new class appearing after deployment.
+
+\subsection{Lightweight models}
+Several recent models target constrained devices. CEMA-Net combines convolutional positional encoding with multi-scale attention at 0.66M parameters \cite{feng2026cema}; an explainable CNN with depthwise-separable convolutions, LIME, and SHAP uses 30,611 parameters \cite{ghaleb2025}; and a hardware-aware architecture search yields 88.26K parameters and 10.08M FLOPs at 96.60\% accuracy on ISCX VPN-nonVPN \cite{hwnas2026}. Depthwise-separable convolutions \cite{howard2017} are the common size-reduction device. All three are closed-set classifiers.
+
+\subsection{Few-shot adaptation}
+CL-MetaFlow combines contrastive pre-training with few-shot learning and reports a 5-way, 5-shot macro F1 of 0.620 on ISCX-VPN-2016 and ISCX-Tor-2017 \cite{li2025clmetaflow}. ICT-META uses in-context learning with a transformer and reports 85.67\% accuracy for 5-way, 5-shot cross-domain web traffic \cite{ictmeta2026}. The underlying tools are prototypical networks \cite{snell2017} and supervised contrastive learning \cite{khosla2020}. In image classification, however, a linear classifier on a well-trained embedding is a strong baseline \cite{chen2019,tian2020}, which motivates testing whether contrastive pre-training is needed at all.
+
+\subsection{Datasets and evaluation practice}
+CESNET-QUIC22 contains 153 million QUIC flows from a backbone network over four weeks, with packet sequences and service labels \cite{luxemburk2023}, which allows a time-based evaluation on current traffic. Systematisation and reassessment studies \cite{wick2025,zhao2025} motivate strong baselines and careful evaluation.
+
+\subsection{Positioning}
+Table~\ref{tab:related} summarises the studies. No reviewed work combines a lightweight encoder, adaptation to unseen classes from a few flows, QUIC traffic, and evaluation on a later week. This paper evaluates that combination and, in contrast to the reviewed few-shot work, tests contrastive pre-training against simple alternatives.
+
+\begin{table*}[t]
+\caption{Summary of key related studies. Results are as reported in the original papers and were not re-measured. n/r: not recorded.}
+\label{tab:related}
+\centering\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{p{3.0cm}p{3.2cm}p{3.6cm}p{3.6cm}p{3.3cm}}
+\toprule
+Study & Setting & Dataset & Reported result & Model size \\
+\midrule
+CL-MetaFlow \cite{li2025clmetaflow} & Few-shot, contrastive + ProtoNet & ISCX-VPN-2016, ISCX-Tor-2017 & Macro F1 0.620 (5-way 5-shot) & n/r \\
+ICT-META \cite{ictmeta2026} & Few-shot, in-context & DC dataset (WPA2), Google Home & Accuracy 85.67\% (5-way 5-shot, cross-domain) & Transformer (heavy) \\
+CEMA-Net \cite{feng2026cema} & Closed-set, lightweight & Three public datasets & n/r & 0.66M parameters \\
+Explainable CNN \cite{ghaleb2025} & Closed-set, lightweight, LIME/SHAP & n/r & n/r & 30,611 parameters; 0.627 MFLOPS \\
+Hardware-aware NAS \cite{hwnas2026} & Closed-set, edge & ISCX VPN-nonVPN & Accuracy 96.60\% & 88.26K parameters; 10.08M FLOPs \\
+QUIC CNNs \cite{pettorru2025} & Closed-set CNNs & QUIC traffic & Accuracy $\approx$92\%; chat and VoIP confused & Low-complexity CNNs \\
+CLSTM-MT \cite{qiu2025} & Semi-supervised, closed-set & ISCXVPN2016, ISCXTOR2016 & Accuracy up to 97.84\% and 86.3\% & n/r \\
+Stacked ensemble \cite{elshewey2025} & Closed-set, six categories & 145,671 HTTPS flows & Macro F1 0.9932 & Ensemble of five networks \\
+Mobile traffic RF \cite{ismail2026} & Closed-set, 20 apps & MIRAGE-2019 & Accuracy 71.83\%; macro F1 0.6701 & Random Forest \\
+\textbf{This work} & Few-shot, 5-way and 31-way & CESNET-QUIC22 (XS), 2022 & Macro F1 0.762 (5-way 5-shot, proposed) & 66,240 parameters; 0.35M MACs \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Proposed Methodology}
+\subsection{Problem formulation}
+A flow is represented as $x=(\mathbf S,\mathbf f)$, where $\mathbf S\in\mathbb R^{3\times L}$ holds the inter-packet time, direction, and payload size of the first $L=30$ packets and $\mathbf f\in\mathbb R^{11}$ holds flow-level statistics. The label set is split into disjoint base classes $\mathcal Y_b$ ($|\mathcal Y_b|=70$) and novel classes $\mathcal Y_n$ ($|\mathcal Y_n|=31$). An encoder $g_\theta:x\mapsto \mathbf z\in\mathbb R^{128}$ is trained only on flows from $\mathcal Y_b$. At test time, an $n$-way $k$-shot episode draws a class subset $\mathcal C\subseteq\mathcal Y_n$ with $|\mathcal C|=n$, $k$ labelled support flows per class, and a query set; the task is to label each query flow using the frozen encoder and the support flows only. The embedding is L2-normalised, $\bz=\mathbf z/\|\mathbf z\|_2$.
+
+\subsection{Input representation}
+The input contains no payload, IP addresses, ports, or server names. Shorter flows are zero-padded after standardisation; a mask derived from the stored sequence length is used to exclude padding from scaling statistics and to zero the padded positions. The 11 flow statistics are bytes and packets in each direction, duration, sequence length, number of round trips, sequence duration, and three flow-end-reason indicators.
+
+\subsection{Encoder architecture}
+Fig.~\ref{fig:arch} and Table~\ref{tab:arch} describe the encoder. A stem convolution is followed by three depthwise-separable blocks, each a depthwise convolution (kernel size 3, one filter per channel) followed by a $1\times1$ pointwise convolution, batch normalisation, and ReLU. For $c_{in}$ input channels, $c_{out}$ output channels, and kernel size $K$, a standard convolution has $Kc_{in}c_{out}$ weights and a depthwise-separable one has $Kc_{in}+c_{in}c_{out}$, a ratio of $1/c_{out}+1/K$. Global mean and max pooling summarise the sequence, a small branch embeds the flow statistics, and a linear layer produces the 128-dimensional embedding.
+
+\begin{figure*}[t]
+\centering
+\resizebox{0.97\textwidth}{!}{%
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners=2pt,align=center,font=\scriptsize,minimum height=10mm,minimum width=16mm,fill=blue!7},
+  io/.style={draw,rounded corners=2pt,align=center,font=\scriptsize,minimum height=10mm,minimum width=16mm,fill=gray!14},
+  tr/.style={draw,rounded corners=2pt,align=center,font=\scriptsize,minimum height=10mm,minimum width=22mm,fill=orange!14},
+  te/.style={draw,rounded corners=2pt,align=center,font=\scriptsize,minimum height=10mm,minimum width=22mm,fill=green!12},
+  arr/.style={-{Latex[length=1.8mm]},thick}]
+\node[io] (in) {Input\\$3\times30$ sequence\\(time, direction, size)};
+\node[box,right=5mm of in] (stem) {Stem\\Conv1d $3\!\to\!32$\\BN, ReLU};
+\node[box,right=5mm of stem] (b1) {DS block 1\\$32\!\to\!64$\\max-pool 2};
+\node[box,right=5mm of b1] (b2) {DS block 2\\$64\!\to\!128$\\max-pool 2};
+\node[box,right=5mm of b2] (b3) {DS block 3\\$128\!\to\!128$};
+\node[box,right=5mm of b3] (gp) {Global mean\\and max pool\\(256)};
+\node[box,right=5mm of gp] (cat) {Concat (288)\\Linear\\$288\!\to\!128$};
+\node[io,right=5mm of cat] (z) {Embedding\\$\bar{\mathbf z}$ (128-d,\\L2-normalised)};
+\node[io,below=7mm of b3] (fs) {11 flow\\statistics};
+\node[box,right=5mm of fs] (fl) {Linear\\$11\!\to\!32$, ReLU};
+\node[tr,above right=7mm and 2mm of z,xshift=4mm] (head) {Training only:\\SupCon head $128\!\to\!64$\\loss on 70 base classes};
+\node[te,below right=7mm and 2mm of z,xshift=4mm] (proto) {Test time (novel classes):\\prototypes or linear probe\\from $k$ support flows};
+\draw[arr] (in)--(stem); \draw[arr] (stem)--(b1); \draw[arr] (b1)--(b2); \draw[arr] (b2)--(b3);
+\draw[arr] (b3)--(gp); \draw[arr] (gp)--(cat); \draw[arr] (cat)--(z);
+\draw[arr] (fs)--(fl); \draw[arr] (fl)-|(cat);
+\draw[arr] (z)--(head); \draw[arr] (z)--(proto);
+\end{tikzpicture}}
+\caption{Architecture of the proposed encoder. DS: depthwise-separable convolution block; BN: batch normalisation. The SupCon head is discarded after pre-training.}
+\label{fig:arch}
+\end{figure*}
+
+\begin{table}[t]
+\caption{Architecture and training settings.}
+\label{tab:arch}
+\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{p{1.6cm}p{6.6cm}}
+\toprule
+Component & Setting \\
+\midrule
+Input & $3\times30$ sequence and 11 flow statistics \\
+Stem & Conv1d $3\to32$, kernel 3, BN, ReLU \\
+Blocks & Three DS blocks, $32\to64\to128\to128$, BN, ReLU; max-pool by 2 after the first two \\
+Pooling & Global mean and max, concatenated (256 values) \\
+Flow branch & Linear $11\to32$, ReLU; concatenated (288 values) \\
+Embedding & Linear $288\to128$; L2-normalised for distances \\
+SupCon head & ReLU, Linear $128\to64$, L2-normalised; $\tau=0.1$; one view per flow, no augmentation \\
+Optimiser & Adam, one-cycle schedule, maximum learning rate $2\times10^{-3}$, batch 512, 20 epochs \\
+Few-shot & Prototypes; linear probe: logistic regression, $C=10$ \\
+Parameters & 66,240 (258.75~KB in 32-bit floats) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Pre-training objectives}
+For a batch $B$ with encoder outputs $\mathbf z_i$ and labels $y_i\in\mathcal Y_b$, the SupCon objective \cite{khosla2020} uses $\mathbf h_i=\mathrm{norm}(W\,\mathrm{ReLU}(\mathbf z_i))\in\mathbb R^{64}$ and
+\begin{equation}
+\begin{split}
+\mathcal L_{\mathrm{SupCon}}={}&\frac1{|A|}\sum_{i\in A}\frac{-1}{|P(i)|}\sum_{p\in P(i)}\\
+&\log\frac{\exp(\mathbf h_i^{\top}\mathbf h_p/\tau)}{\sum_{a\in B\setminus\{i\}}\exp(\mathbf h_i^{\top}\mathbf h_a/\tau)},
+\end{split}
+\end{equation}
+where $P(i)=\{p\neq i: y_p=y_i\}$ are the in-batch positives of anchor $i$, $A=\{i:|P(i)|>0\}$, and $\tau=0.1$. The baseline recipe replaces it with cross-entropy on the 70 base classes,
+\begin{equation}
+\mathcal L_{\mathrm{CE}}=-\frac1{|B|}\sum_{i\in B}\log\frac{\exp(\mathbf w_{y_i}^{\top}\mathbf z_i+b_{y_i})}{\sum_{c\in\mathcal Y_b}\exp(\mathbf w_{c}^{\top}\mathbf z_i+b_{c})}.
+\end{equation}
+
+\subsection{Few-shot adaptation}
+In the prototype classifier \cite{snell2017}, the support set $S_c$ of class $c$ with $k$ flows yields the prototype $\mathbf p_c=\frac1k\sum_{x\in S_c}\bz(x)$ and a query $x_q$ is assigned to $\hat y=\arg\min_{c\in\mathcal C}\|\bz(x_q)-\mathbf p_c\|_2$. For unit vectors, $\|\mathbf a-\mathbf b\|_2^2=2-2\cos(\mathbf a,\mathbf b)$, so this is equivalent to cosine similarity. The linear-probe alternative fits a multinomial logistic regression ($C=10$) on the support embeddings; it was added so that the contribution of the prototype step can be isolated. Algorithms~\ref{alg:pre} and~\ref{alg:ep} give the procedure.
+
+\begin{algorithm}[t]
+\caption{Base-class pre-training}\label{alg:pre}
+\begin{algorithmic}[1]
+\Require Base set $\mathcal D_b$, epochs $E{=}20$, batch size $b{=}512$, max learning rate $2\times10^{-3}$
+\State Initialise encoder $g_\theta$ and head (SupCon head, or linear classifier for CE)
+\For{epoch $=1,\dots,E$}
+  \State Shuffle $\mathcal D_b$ and split into batches of size $b$
+  \For{each batch $B$}
+    \State $\mathbf z_i\gets g_\theta(x_i)$ for $i\in B$
+    \State $\mathcal L\gets\mathcal L_{\mathrm{SupCon}}$ (or $\mathcal L_{\mathrm{CE}}$)
+    \State Adam step with one-cycle learning-rate schedule
+  \EndFor
+\EndFor
+\State \Return $g_\theta$ (head discarded)
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[t]
+\caption{One $n$-way $k$-shot evaluation episode}\label{alg:ep}
+\begin{algorithmic}[1]
+\Require Frozen encoder, support pool, query pool, $n$, $k$, random seed
+\State Sample $n$ novel classes $\mathcal C$ ($n{=}31$: all novel classes)
+\For{$c\in\mathcal C$}
+  \State Sample $k$ support flows from the support pool; sample up to 50 queries from the query pool
+\EndFor
+\State Embed all flows; compute $\bz$
+\State \textbf{Prototypes:} $\mathbf p_c\gets$ mean of the $k$ support embeddings; $\hat y\gets\arg\min_c\|\bz-\mathbf p_c\|_2$
+\State \textbf{Linear probe:} fit logistic regression on support embeddings; predict queries
+\State \Return macro F1 and accuracy over the query set
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Changes relative to the Phase 2 proposal}
+No feedback on the Phase 2 methodology was received, so no changes were made in response to feedback. The following deviations arose during implementation: only CESNET-QUIC22 was used (the ISCX datasets planned for comparability were not used); the sequence length is fixed at the 30 packets provided by the dataset; a linear probe was added as an alternative to prototypes; results are reported for both 5-way and 31-way tasks; and re-implementation of CL-MetaFlow and CEMA-Net, a cross-dataset test, and LIME/SHAP explanations were not carried out.
+
+\section{Experimental Setup}
+\subsection{Dataset}
+CESNET-QUIC22 \cite{luxemburk2023} was loaded with the cesnet-datazoo package in its smallest size (XS), with all known services selected. The training week is W-2022-44 (31 October to 6 November 2022; 1,566,944 training and 391,736 validation flows), the test week is W-2022-45 (7 to 13 November 2022; 2,551,901 flows), and there are 101 service classes. Flows are labelled by the service of the server name seen in the handshake.
+
+\subsection{Preprocessing and feature engineering}
+Negative inter-packet times (a fraction of $6\times10^{-7}$ of values) were clipped to zero. Inter-packet times and sizes were transformed with $\log(1+x)$ and standardised with the mean and standard deviation of the base-class training set only; direction was left unscaled. Six of the 11 flow statistics were log-transformed (bytes and packets in each direction, duration, and sequence duration), and all were standardised with base-class training statistics.
+
+\subsection{Class split, subsets, and leakage safeguards}
+The 101 classes were divided randomly with a fixed seed (42) into 70 base and 31 novel classes. Table~\ref{tab:subsets} lists the subsets. The safeguards are: (i) every row is one flow, so all splits are flow-level, and base and novel classes are disjoint; (ii) duplicate packet sequences with the same label were removed within each subset; (iii) query flows with a packet sequence identical to a support-pool flow were removed (39 of 9,114 week-later queries and 29 of 8,372 same-week queries); (iv) scaling statistics were fitted on base training data only; and (v) support flows come from week W-2022-44 and the main query set from W-2022-45. The same-week query set is retained only to measure the effect of the time shift.
+
+\begin{table}[t]
+\caption{Data subsets used in the experiments.}
+\label{tab:subsets}
+\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{p{2.6cm}lrr}
+\toprule
+Subset & Source & Classes & Flows (cap per class) \\
+\midrule
+Base training & W-44 & 70 & 164,183 (4,000) \\
+Base validation$^{\dagger}$ & W-44 (20\%) & 70 & 24,124 (500) \\
+Novel support pool & W-44 & 31 & 14,706 (500) \\
+Novel queries, next week & W-45 & 31 & 9,075 (300) \\
+Novel queries, same week & W-44 (20\%) & 31 & 8,343 (300) \\
+\bottomrule
+\multicolumn{4}{l}{\scriptsize $^{\dagger}$Prepared but not used for tuning. W-44 = W-2022-44, W-45 = W-2022-45.}
+\end{tabular}
+\end{table}
+
+\subsection{Baselines}
+Four baselines use the same inputs, splits, and episodes. (1) A Random Forest \cite{breiman2001} with 100 trees fitted on the flow statistics of the support flows of each episode. (2) The same encoder trained with cross-entropy and used with prototypes (DS-CNN + CE + ProtoNet), which removes contrastive pre-training. (3) The cross-entropy encoder with a linear probe (DS-CNN + CE + linear probe). (4) A standard CNN of the same layout with ordinary convolutions (118,592 parameters), trained with cross-entropy and used with prototypes. A fifth learned variant, DS-CNN + SupCon + linear probe, isolates the prototype step.
+
+\subsection{Evaluation protocol and metrics}
+An episode samples $n$ novel classes ($n=5$ or all 31), draws $k\in\{1,5,10\}$ support flows per class, and classifies up to 50 query flows per class. For each setting, 10 episode seeds were run with 10 episodes per seed for 5-way and 3 episodes per seed for 31-way. The primary metric is macro F1; accuracy, macro precision, and macro recall are also reported, as are parameters, model size, multiply--accumulate operations (MACs), and GPU latency. The main learned models were trained with three seeds and are reported as mean $\pm$ standard deviation over the three training runs; the Random Forest has no training seed and is reported over 10 episode seeds. Ablations were trained once. Statistical comparisons use Welch's $t$-test \cite{welch1947} on these summary statistics.
+
+\subsection{Implementation details and reproducibility}
+The code uses Python with PyTorch \cite{paszke2019}, scikit-learn \cite{pedregosa2011}, and cesnet-datazoo, run on a Google Colab GPU runtime. Optimisation uses Adam \cite{kingma2015} with a one-cycle schedule \cite{smith2017} (Table~\ref{tab:arch}). Seeds: class split 42; per-subset sampling seeds 1 to 5; training seeds 0, 1, 2 for the main models and 0 for ablations; episode seeds 0 to 9. The GPU model and exact library versions were not logged, and cesnet-datazoo was installed from PyPI at run time. All learned models share identical inputs, splits, and episodes, so differences between them come from the model and training recipe alone. Code and data availability are stated in the Declarations.
+
+\section{Results and Analysis}
+\subsection{Main comparison}
+Tables~\ref{tab:main5} and~\ref{tab:main31} and Fig.~\ref{fig:f1shots} give macro F1 on week-later queries. Four observations follow.
+
+\begin{table}[t]
+\caption{Macro F1, 5-way episodes, week-later queries (mean $\pm$ SD over three training seeds). Best per column in bold. DS: depthwise-separable CNN; Std.: standard CNN; Proto: prototypical network; LP: linear probe; CE: cross-entropy.}
+\label{tab:main5}
+\centering\scriptsize
+\setlength{\tabcolsep}{1.2pt}
+\begin{tabular}{lccc}
+\toprule
+Model & 1-shot & 5-shot & 10-shot \\
+\midrule
+\textbf{Proposed} (DS+SupCon+Proto) & $0.652\pm0.005$ & $0.762\pm0.007$ & $0.816\pm0.003$ \\
+DS+CE+Proto & $0.682\pm0.005$ & $0.786\pm0.004$ & $0.830\pm0.002$ \\
+DS+CE+LP & $0.680\pm0.002$ & $\mathbf{0.802\pm0.004}$ & $\mathbf{0.844\pm0.002}$ \\
+Std. CNN+CE+Proto & $\mathbf{0.692\pm0.005}$ & $0.791\pm0.002$ & $0.832\pm0.002$ \\
+DS+SupCon+LP & $0.652\pm0.007$ & $0.781\pm0.005$ & $0.832\pm0.003$ \\
+Random Forest$^{*}$ & $0.290\pm0.024$ & $0.459\pm0.028$ & $0.548\pm0.039$ \\
+\bottomrule
+\multicolumn{4}{l}{\scriptsize $^{*}$No training seed; SD over 10 episode seeds.}
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{Macro F1, 31-way episodes (all novel classes), week-later queries.}
+\label{tab:main31}
+\centering\scriptsize
+\setlength{\tabcolsep}{1.2pt}
+\begin{tabular}{lccc}
+\toprule
+Model & 1-shot & 5-shot & 10-shot \\
+\midrule
+\textbf{Proposed} (DS+SupCon+Proto) & $0.320\pm0.002$ & $0.457\pm0.004$ & $0.493\pm0.006$ \\
+DS+CE+Proto & $0.329\pm0.005$ & $0.480\pm0.006$ & $0.519\pm0.008$ \\
+DS+CE+LP & $0.328\pm0.005$ & $\mathbf{0.499\pm0.004}$ & $\mathbf{0.555\pm0.003}$ \\
+Std. CNN+CE+Proto & $\mathbf{0.341\pm0.007}$ & $0.491\pm0.005$ & $0.531\pm0.004$ \\
+DS+SupCon+LP & $0.313\pm0.003$ & $0.461\pm0.006$ & $0.516\pm0.007$ \\
+Random Forest$^{*}$ & $0.116\pm0.010$ & $0.239\pm0.010$ & $0.306\pm0.008$ \\
+\bottomrule
+\multicolumn{4}{l}{\scriptsize $^{*}$No training seed; SD over 10 episode seeds.}
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{figs/fig1_f1_vs_shots.pdf}
+\caption{Macro F1 against support flows per class for 5-way (left) and 31-way (right) episodes on week-later queries. Error bars: SD over three training seeds (Random Forest: SD over 10 episode seeds). Values from Tables~\ref{tab:main5} and~\ref{tab:main31}.}
+\label{fig:f1shots}
+\end{figure*}
+
+\emph{Learned sequence features are far better than flow statistics.} At 5 shots the learned encoders reach 0.76 to 0.80 (5-way) against 0.46 for the Random Forest, and 0.46 to 0.50 (31-way) against 0.24.
+
+\emph{The proposed SupCon model is the lowest of the learned variants.} Against DS-CNN + CE + ProtoNet it is 0.030, 0.024, and 0.014 lower in 5-way macro F1 at 1, 5, and 10 shots, a gap larger than the training-seed SD (at most 0.007).
+
+\emph{The best model depends on the number of shots.} The standard CNN with prototypes is best at 1 shot (0.692 for 5-way); the DS-CNN with a linear probe is best at 5 and 10 shots (0.802 and 0.844 for 5-way; 0.499 and 0.555 for 31-way).
+
+\emph{A linear probe beats prototypes once a few shots are available.} It is 0.014 to 0.019 higher at 5 and 10 shots for both the CE and SupCon encoders in 5-way, and no better at 1 shot. A plausible reason, not tested here, is that prototypes assume roughly isotropic class clusters, whereas a fitted linear boundary can use the support set to adjust to class-specific spread.
+
+Table~\ref{tab:prf} reports macro precision, recall, F1, and accuracy for two settings (training seed 0). Precision and recall are close to each other and to F1, so the ranking does not depend on the metric.
+
+\begin{table}[t]
+\caption{Macro precision, recall, F1, and accuracy, week-later queries, training seed 0. Top: 5-way 5-shot. Bottom: 31-way 10-shot.}
+\label{tab:prf}
+\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lcccc}
+\toprule
+Model & Prec. & Rec. & F1 & Acc. \\
+\midrule
+\multicolumn{5}{l}{\emph{5-way, 5-shot}} \\
+Proposed & 0.785 & 0.775 & 0.770 & 0.775 \\
+DS+CE+Proto & 0.796 & 0.788 & 0.782 & 0.788 \\
+DS+CE+LP & 0.807 & 0.801 & 0.797 & 0.801 \\
+Std. CNN+CE+Proto & 0.807 & 0.798 & 0.793 & 0.798 \\
+DS+SupCon+LP & 0.797 & 0.790 & 0.784 & 0.790 \\
+Random Forest$^{\ddagger}$ & 0.469 & 0.455 & 0.448 & 0.455 \\
+\midrule
+\multicolumn{5}{l}{\emph{31-way, 10-shot}} \\
+Proposed & 0.513 & 0.511 & 0.499 & 0.511 \\
+DS+CE+Proto & 0.523 & 0.526 & 0.512 & 0.526 \\
+DS+CE+LP & 0.566 & 0.560 & 0.553 & 0.560 \\
+Std. CNN+CE+Proto & 0.542 & 0.542 & 0.527 & 0.542 \\
+DS+SupCon+LP & 0.529 & 0.540 & 0.519 & 0.540 \\
+Random Forest$^{\ddagger}$ & 0.311 & 0.320 & 0.308 & 0.320 \\
+\bottomrule
+\multicolumn{5}{l}{\scriptsize $^{\ddagger}$Evaluated with 5 episode seeds; other models with 10.}
+\end{tabular}
+\end{table}
+
+\subsection{Statistical evidence}
+Table~\ref{tab:welch} tests whether the SupCon model differs from three cross-entropy baselines. Differences are Welch tests computed from the reported means and standard deviations over $n=3$ training seeds, so they reflect training-seed variation only; the class split is fixed, standard deviations are rounded to three decimals, and no correction for multiple comparisons is applied, so the $p$-values are indicative. In 5-way episodes, all nine differences are negative with 95\% confidence intervals that exclude zero. In 31-way episodes, the 1-shot differences against the two DS-CNN + CE variants include zero, and all other differences are negative with intervals that exclude zero.
+
+\begin{table*}[t]
+\caption{Proposed model minus baseline in macro F1 (week-later queries): difference, 95\% CI of the difference, and Welch $p$-value ($n=3$ training seeds).}
+\label{tab:welch}
+\centering\footnotesize
+\setlength{\tabcolsep}{1.6pt}
+\begin{tabular}{llcc}
+\toprule
+Baseline & $k$ & 5-way $\Delta$ [95\% CI], $p$ & 31-way $\Delta$ [95\% CI], $p$ \\
+\midrule
+\multirow{3}{*}{DS+CE+Proto} & 1 & $-$.030 [$-$.041,$-$.019], .002 & $-$.009 [$-$.020,$+$.002], .074 \\
+ & 5 & $-$.024 [$-$.038,$-$.010], .012 & $-$.023 [$-$.035,$-$.011], .008 \\
+ & 10 & $-$.014 [$-$.020,$-$.008], .004 & $-$.026 [$-$.043,$-$.009], .013 \\
+\midrule
+\multirow{3}{*}{DS+CE+LP} & 1 & $-$.028 [$-$.039,$-$.017], .005 & $-$.008 [$-$.019,$+$.003], .094 \\
+ & 5 & $-$.040 [$-$.054,$-$.026], .003 & $-$.042 [$-$.051,$-$.033], $<$.001 \\
+ & 10 & $-$.028 [$-$.034,$-$.022], $<$.001 & $-$.062 [$-$.074,$-$.050], .001 \\
+\midrule
+\multirow{3}{*}{Std.+CE+Proto} & 1 & $-$.040 [$-$.051,$-$.029], .001 & $-$.021 [$-$.037,$-$.005], .028 \\
+ & 5 & $-$.029 [$-$.045,$-$.013], .014 & $-$.034 [$-$.044,$-$.024], .001 \\
+ & 10 & $-$.016 [$-$.022,$-$.010], .003 & $-$.038 [$-$.050,$-$.026], .001 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Effect of a time shift}
+Support flows always come from the training week. Table~\ref{tab:time} and Fig.~\ref{fig:time} compare same-week and next-week queries. At 5 and 10 shots the following week is 0.013 to 0.021 lower for all three models. At 1 shot there is no consistent effect. The effect is small for a one-week gap; longer gaps were not tested. Same-week queries may contain near-duplicates of support flows from the same sessions, even though identical sequences were removed, so same-week numbers are the less strict of the two.
+
+\begin{table}[t]
+\caption{Macro F1 (5-way) for same-week and next-week queries (training seed 0).}
+\label{tab:time}
+\centering\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{llccc}
+\toprule
+Model & Queries & 1-shot & 5-shot & 10-shot \\
+\midrule
+\multirow{2}{*}{Proposed} & Same week & 0.646 & 0.786 & 0.832 \\
+ & Next week & 0.657 & 0.770 & 0.819 \\
+\multirow{2}{*}{DS-CNN+CE+LP} & Same week & 0.682 & 0.810 & 0.856 \\
+ & Next week & 0.677 & 0.797 & 0.842 \\
+\multirow{2}{*}{Std. CNN+CE+Proto} & Same week & 0.692 & 0.814 & 0.851 \\
+ & Next week & 0.698 & 0.793 & 0.832 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\columnwidth]{figs/fig2_time_shift.pdf}
+\caption{Effect of the one-week time shift on 5-way macro F1 (training seed 0; values from Table~\ref{tab:time}). LP: linear probe.}
+\label{fig:time}
+\end{figure}
+
+\subsection{Efficiency}
+Table~\ref{tab:eff} reports the cost of three encoders. MACs cover convolution and linear layers for one flow; model size assumes 32-bit floats; latency is GPU time per flow at batch size 1,024. Depthwise-separable convolutions give 44\% fewer parameters and $2.7\times$ fewer MACs than the standard layout; under the same CE and prototype recipe the cost in 5-way macro F1 is 0.010, 0.005, and 0.002 at 1, 5, and 10 shots (Table~\ref{tab:main5}). GPU latency does not favour the lighter encoder: depthwise layers are not faster on a GPU, and the same architecture measured between 0.0024 and 0.0030 ms across runs, so differences of that size are measurement noise. Parameters and MACs are therefore the meaningful efficiency measures here. CPU or microcontroller latency, energy, and activation memory were not measured. Fig.~\ref{fig:params} relates parameters and accuracy for all trained encoders.
+
+\begin{table}[t]
+\caption{Encoder cost. The no-flow-statistics encoder still instantiates the unused 11$\to$32 layer, which is counted in its parameters.}
+\label{tab:eff}
+\centering\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{lcccc}
+\toprule
+Encoder & Params & KB & MACs/flow & ms/flow \\
+\midrule
+DS (proposed) & 66,240 & 258.75 & 353,312 & 0.0029 \\
+Standard conv. & 118,592 & 463.25 & 942,880 & 0.0021 \\
+DS, no flow stats & 62,144 & 242.75 & 348,864 & 0.0024 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\columnwidth]{figs/fig3_params_vs_f1.pdf}
+\caption{Encoder parameters against 5-way, 5-shot macro F1 on next-week queries (training seed 0). LP: linear probe.}
+\label{fig:params}
+\end{figure}
+
+\subsection{Error analysis and qualitative examples}
+Figs.~\ref{fig:perclass} and~\ref{fig:conf} analyse the proposed model on the 31-way, 10-shot task with next-week queries, pooled over 10 episode seeds. Classes are identified by numeric dataset IDs; the confusion-matrix axes index the novel classes in ascending ID order.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.78\textwidth]{figs/fig6_per_class.png}
+\caption{Per-class F1 of the proposed model, 31-way 10-shot, next-week queries, sorted by F1 (numeric class IDs).}
+\label{fig:perclass}
+\end{figure*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\columnwidth]{figs/fig7_confusion.png}
+\caption{Row-normalised confusion matrix of the proposed model, 31-way 10-shot, next-week queries.}
+\label{fig:conf}
+\end{figure}
+
+\emph{The average hides large differences between classes.} Per-class F1 ranges from 0.102 (class 11) to 0.850 (class 19). The five lowest classes are 11, 90, 88, 74, and 64 (0.102 to 0.246); the five highest are 34, 22, 66, 30, and 19 (0.802 to 0.850).
+
+\emph{Confusions concentrate in a few pairs.} The largest are class 49 predicted as 41 (37\% of its flows), 47 as 54 (26\%), 67 as 6 (26\%), 41 as 49 (24\%), 77 as 97 (24\%), 66 as 30 (23\%), 53 as 41 (21\%), and 54 as 47 (19\%); the pairs 49 and 41, and 47 and 54, are confused in both directions.
+
+\emph{Lowest-label setting.} At 1 shot the 31-way macro F1 is 0.32 for the proposed model and at most 0.35 for any learned model.
+
+Class IDs were not mapped to service names, so the reason for these pairs cannot be stated. A plausible explanation, which remains a hypothesis, is that these are services with similar server software or client libraries and therefore similar early-packet behaviour. Class frequency, protocol groups, and feature explanations were not analysed.
+
+\section{Comparison with Base Papers and State of the Art}
+The base papers are the studies on which the problem, the model design, and the evaluation design build: CL-MetaFlow (contrastive pre-training with few-shot learning), ICT-META (few-shot adaptation), and three lightweight models, namely CEMA-Net, the explainable depthwise-separable CNN, and the hardware-aware search model. Table~\ref{tab:base} summarises them. None was re-implemented; all figures for these papers are taken from the published results as recorded in the literature review and are marked with an asterisk.
+
+\begin{table*}[t]
+\caption{Summary of the base papers. Reported values are as recorded in the review notes; n/r: not recorded.}
+\label{tab:base}
+\centering\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{p{2.2cm}p{2.5cm}p{2.9cm}p{2.5cm}p{1.4cm}p{2.5cm}p{2.5cm}}
+\toprule
+Base paper & Problem & Method & Dataset & Metric & Reported result & Limitation relative to this study \\
+\midrule
+CL-MetaFlow, Li et al., 2025 \cite{li2025clmetaflow} & Few-shot encrypted traffic classification & Contrastive pre-training and few-shot learning & ISCX-VPN-2016, ISCX-Tor-2017 & Macro F1 & 0.620 (5-way 5-shot) & Older ISCX captures; model size n/r \\
+ICT-META, 2026 \cite{ictmeta2026} & Few-shot, cross-domain web traffic & In-context learning with a transformer & DC dataset (WPA2), Google Home & Accuracy & 85.67\% (5-way 5-shot) & Heavy model; accuracy only \\
+CEMA-Net, Feng et al., 2026 \cite{feng2026cema} & Lightweight encrypted traffic classification & Convolutional positional encoding, multi-scale attention & Three public datasets & n/r & 0.66M parameters & Closed-set; about ten times larger than the encoder here \\
+Explainable CNN, Ghaleb et al., 2025 \cite{ghaleb2025} & Lightweight, explainable classification & Depthwise-separable CNN, LIME, SHAP & n/r & n/r & 30,611 parameters; 0.627 MFLOPS & Closed-set; no adaptation to new classes \\
+Hardware-aware NAS, 2026 \cite{hwnas2026} & Classification on resource-constrained devices & Hardware-aware architecture search & ISCX VPN-nonVPN & Accuracy & 96.60\%; 88.26K parameters; 10.08M FLOPs & Closed-set; no adaptation to new classes \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Quantitative comparison}
+Table~\ref{tab:quant} places the results of this study next to the reported figures. Only CL-MetaFlow reports a metric (5-way 5-shot macro F1) in the same form; the others are accuracy or model-size comparisons. Accuracy values for this study are the 5-way 5-shot figures of training seed 0 (Table~\ref{tab:prf}), since accuracy was not aggregated over training seeds. The datasets, class pools, and tasks differ, so the table indicates where a comparison is meaningful and is not a ranking.
+
+\begin{table*}[t]
+\caption{Quantitative comparison. Values marked * are taken from the original papers. ``Ours'' uses the proposed model unless stated; ``best variant'' is DS-CNN + CE + linear probe.}
+\label{tab:quant}
+\centering\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{p{2.4cm}p{2.3cm}p{2.3cm}p{2.4cm}p{2.3cm}p{2.3cm}p{2.3cm}}
+\toprule
+Base paper & Metric & Reported* & Ours & Absolute difference & Relative difference & Same data and setting? \\
+\midrule
+CL-MetaFlow & Macro F1, 5-way 5-shot & 0.620* & 0.762 (best variant: 0.802) & +0.142 (+0.182) & +22.9\% (+29.4\%) & No \\
+ICT-META & Accuracy, 5-way 5-shot & 85.67\%* & 77.5\% (best variant: 80.1\%) & $-8.2$ ($-5.6$) points & $-9.5\%$ ($-6.5\%$) & No (cross-domain) \\
+CEMA-Net & Parameters & 0.66M* & 66,240 & $-$0.59M & $-$90\% ($10.0\times$ fewer) & Size only \\
+Explainable CNN & Parameters & 30,611* & 66,240 & +35,629 & +116\% ($2.2\times$ more) & Size only \\
+Explainable CNN & MFLOPS & 0.627* & 0.71 (2 FLOPs per MAC) & +0.08 & +13\% & Size only; counting differs \\
+Hardware-aware NAS & Parameters & 88.26K* & 66,240 & $-$22.0K & $-$25\% & Size only \\
+Hardware-aware NAS & FLOPs & 10.08M* & 0.71M (2 FLOPs per MAC) & $-$9.37M & $-$93\% ($14.3\times$ fewer) & Size only; counting differs \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Methodological comparison}
+CL-MetaFlow also combines contrastive pre-training with a prototype-style few-shot classifier; this study differs by testing that combination against cross-entropy training and a linear probe, by using a depthwise-separable encoder of 66,240 parameters, and by evaluating on a later week. ICT-META relies on a transformer, whereas the encoder here is a small CNN with no attention. CEMA-Net, the explainable CNN, and the hardware-aware model are closed-set classifiers; this study keeps their emphasis on small size, shares the depthwise-separable design with the explainable CNN, and evaluates adaptation to classes unseen during training, which these papers do not. This study does not provide the explanation analysis (LIME and SHAP) of the explainable CNN.
+
+\subsection{Improvement analysis}
+Against CL-MetaFlow, the 5-way 5-shot macro F1 here is higher by 0.142 absolute (22.9\% relative) for the proposed model and by 0.182 (29.4\%) for the best variant. This is not evidence of an improvement over CL-MetaFlow, because CL-MetaFlow was not re-implemented on CESNET-QUIC22 and the sources of the gap cannot be separated. Possible contributors, none of which was tested, are the dataset (101 QUIC service classes against ISCX VPN and Tor application classes), the class split (drawn once by the authors), and the episode design. On size, the encoder is about ten times smaller than CEMA-Net, about 25\% smaller than the hardware-aware model, and about twice the size of the 30,611-parameter explainable CNN; in FLOPs it is below the 10.08M of the search model and slightly above the 0.627 MFLOPS of the explainable CNN. This study does not outperform ICT-META on accuracy (77.5\% and 80.1\% against 85.67\%), although the settings differ.
+
+\subsection{Fairness and limitations of the comparison}
+Five factors limit a fair comparison: (1) different datasets and capture years; (2) few-shot episodes against closed-set classification; (3) accuracy reported by some papers against macro F1 here; (4) a class split and episode design chosen by the authors, from a single split; and (5) different efficiency conventions (MACs, FLOPs, and MFLOPS), with this study counting convolution and linear layers only. Results that could not be reproduced are not claimed.
+
+\section{Ablation Study}
+Table~\ref{tab:abl} and Fig.~\ref{fig:abl} change one component of the proposed model at a time. Each variant was trained once (training seed 0); the training-seed SD in Table~\ref{tab:main5} is at most 0.007, so single-run differences below about 0.02 should not be over-interpreted.
+
+\begin{table}[t]
+\caption{Ablations on next-week queries (training seed 0). $\Delta$: change in 5-way 5-shot macro F1 relative to the full model.}
+\label{tab:abl}
+\centering\footnotesize
+\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{p{3.3cm}cccrc}
+\toprule
+Variant & 5w 1s & 5w 5s & 5w 10s & $\Delta$ & 31w 5s \\
+\midrule
+Full proposed model & 0.657 & 0.770 & 0.819 & -- & 0.462 \\
+No contrastive (CE instead) & 0.676 & 0.782 & 0.828 & +0.013 & 0.475 \\
+No prototypes (linear probe) & 0.655 & 0.784 & 0.834 & +0.015 & 0.463 \\
+Standard conv. instead of DS & 0.666 & 0.776 & 0.826 & +0.006 & 0.481 \\
+No timing channel & 0.623 & 0.735 & 0.792 & $-$0.035 & 0.423 \\
+No direction channel & 0.620 & 0.749 & 0.801 & $-$0.020 & 0.446 \\
+No packet-size channel & 0.587 & 0.717 & 0.781 & $-$0.053 & 0.406 \\
+No flow statistics & 0.656 & 0.772 & 0.810 & +0.002 & 0.465 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\columnwidth]{figs/fig4_ablations.pdf}
+\caption{Ablations: 5-way, 5-shot macro F1 on next-week queries (training seed 0, single run). Dashed line: full model.}
+\label{fig:abl}
+\end{figure}
+
+\emph{Inputs.} Removing packet size costs 0.053 at 5-way 5-shot, removing timing costs 0.035, and removing direction costs 0.020; the same order holds at 31-way. Removing the flow statistics changes macro F1 by +0.002, so the 11 statistics add nothing measurable once the sequence is available; dropping them would save at least 4,096 parameters.
+
+\emph{Architecture and training.} Removing contrastive pre-training, replacing prototypes with a linear probe, and replacing depthwise-separable with standard convolutions all give results equal to or higher than the full model, by 0.006 to 0.015 at 5-way 5-shot. This agrees with the three-seed results in Table~\ref{tab:main5} and Table~\ref{tab:welch}: no component of the full proposed model was shown to improve macro F1 in this setup. The depthwise-separable design is nevertheless justified by its cost, not its accuracy (Table~\ref{tab:eff}).
+
+\section{Discussion}
+\subsection{Why the method works and what it implies}
+The large gap between the learned encoders and the Random Forest shows that the first 30 packets carry much more service information than aggregate flow statistics, and the input ablation attributes most of it to packet size, then timing, then direction. The finding that flow statistics are redundant suggests a still smaller model. The reason for the dominance of packet size was not tested; a plausible explanation is that handshake and early application messages of a service have characteristic lengths. For a deployment that must add a service from 5 to 10 labelled flows, the best option in these experiments is a cross-entropy-trained depthwise-separable encoder with a linear probe, which needs no contrastive stage. A classifier that must separate many similar services (31-way) is still unreliable at 1 to 5 shots, and some classes are recognised far worse than others.
+
+\subsection{Why SupCon did not help}
+Possible reasons, none tested, are that the contrastive loss was still decreasing after 20 epochs, that each flow was used as a single view with no augmentation, that temperature, batch size, and epochs were not tuned, and that the 30-packet input may already be well separated by cross-entropy features. The conclusion therefore applies to this configuration and not to contrastive pre-training in general. It is consistent with the advice in \cite{wick2025,zhao2025} to establish strong simple baselines before crediting complexity, and with image-domain findings on linear classifiers \cite{chen2019,tian2020}.
+
+\subsection{Strengths, limitations, failure cases, and threats to validity}
+\emph{Strengths:} strict splits, multiple seeds, an explicit time shift, and an input analysis. \emph{Failure cases:} per-class F1 from 0.10 to 0.85, systematic pairwise confusions, and weak 1-shot performance (0.32 to 0.35 in 31-way). \emph{Limitations and threats:} (i) \emph{external validity}: one dataset, one protocol (QUIC only, 2022), no TLS or ISCX test, and no cross-dataset result; (ii) \emph{split dependence}: the 70/31 partition was drawn once (seed 42) and results may differ for other partitions; (iii) \emph{short time gap}: only the next week was tested; (iv) \emph{single-seed ablations}: small differences are unreliable; (v) \emph{untuned contrastive stage}: no search over temperature, epochs, batch size, or augmentation, and the base validation set was not used for tuning; (vi) \emph{input length}: only 30 packets; (vii) \emph{efficiency scope}: latency measured on a GPU only, and MACs cover convolution and linear layers only; (viii) \emph{label construction}: labels come from handshake server names, which may group heterogeneous traffic; (ix) \emph{offline evaluation} on captured flows; (x) \emph{related work not reproduced}, so Section~VI compares reported numbers only; and (xi) \emph{statistics}: Table~\ref{tab:welch} uses three training seeds and rounded standard deviations.
+
+\subsection{Were the research gap and objectives met?}
+The evidence gives a qualified yes for three of four parts. The encoder is lightweight (66,240 parameters, 0.35M MACs) at a cost of at most 0.010 macro F1 against a standard layout. It adapts from few flows (0.76 to 0.80 in 5-way at 5 shots against 0.46 for the Random Forest), though the full 31-way task is much harder (0.46 to 0.50 at 5 shots, 0.49 to 0.56 at 10). The evaluation is leakage-resistant and the next-week shift costs at most 0.021, although this does not establish robustness to longer-term change. The fourth part, that contrastive pre-training improves few-shot adaptation, was not supported.
+
+\section{Conclusion and Future Work}
+A 66,240-parameter depthwise-separable encoder classified new QUIC service classes from a few labelled flows much better than a flow-statistics Random Forest, lost little on traffic from the following week, and cost much less than a standard convolutional encoder. The hypothesis that SupCon pre-training improves few-shot adaptation was not supported: cross-entropy training matched or beat it, and a linear probe on the frozen embeddings was the best option at 5 and 10 shots. The conclusions are limited to one dataset, one class split, and a one-week shift.
+
+Future work should first tune the contrastive stage on a validation split of base classes and test augmentation; then repeat the experiments over several class splits and on TLS and ISCX data, with multiple training seeds for the ablations; measure CPU and microcontroller latency and energy; and map class IDs to services to explain the confusions.
+
+\section*{Declarations and Acknowledgements}
+\textbf{Data availability.} CESNET-QUIC22 is public \cite{luxemburk2023} and was loaded with the cesnet-datazoo package (XS size, weeks W-2022-44 and W-2022-45). \textbf{Code availability.} The notebook and result files (res\_all.csv, res\_seeds.csv, res\_prf.csv, efficiency.csv, encoder weights) are available at: \url{https://github.com/[user]/[repository]}. \textbf{Conflict of interest.} The authors declare no conflict of interest. \textbf{Funding.} This work received no specific funding. \textbf{AI-tool usage.} A large language model (Claude, Anthropic) was used to draft and edit the manuscript text, tables, and LaTeX source, and to compute the summary statistics in Table~\ref{tab:welch} from the reported means and standard deviations. The experiments, code, and results are the authors' own, and the authors take responsibility for the content.
+
+\appendices
+\section{Parameter count of the proposed encoder}
+Parameters per component: stem 320 (+64 batch norm); block 1 depthwise 128, pointwise 2,112, batch norm 128; block 2 depthwise 256, pointwise 8,320, batch norm 256; block 3 depthwise 512, pointwise 16,512, batch norm 256; flow branch 384; embedding layer 36,992; total 66,240. The standard-convolution variant replaces each depthwise-plus-pointwise pair with a single $K{=}3$ convolution, giving 118,592 parameters.
+
+\section{Reproducibility summary}
+Class split: seed 42 (70 base, 31 novel). Caps per class: 4,000 (base training), 500 (base validation and support pool), 300 (queries). Sampling seeds: 1 to 5. Training: Table~\ref{tab:arch}; seeds 0, 1, 2 (main models), 0 (ablations). Evaluation: episode seeds 0 to 9; 10 episodes per seed for 5-way and 3 for 31-way; up to 50 queries per class. Random Forest: 100 trees, fixed random state 0, flow statistics only. Linear probe: scikit-learn logistic regression, $C=10$, at most 500 iterations.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+\end{document}
